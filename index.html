@@ -924,6 +924,46 @@
 
     const STORAGE_KEY = 'cam_nang_luyen_tap_a_minh_tracker_v1';
     const THEME_KEY = 'cam_nang_luyen_tap_theme_v1';
+    const GS_URL_KEY = 'cam_nang_luyen_tap_gs_url_v1';
+    const GS_LAST_SYNC_KEY = 'cam_nang_luyen_tap_gs_last_sync_v1';
+
+    const APPS_SCRIPT_CODE = `function doGet(e) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var rawSheet = ss.getSheetByName('RawData');
+  var payload = { ok: true, data: null };
+  if (rawSheet) {
+    var val = rawSheet.getRange('A1').getValue();
+    if (val) {
+      try { payload.data = JSON.parse(val); } catch (err) {}
+    }
+  }
+  return ContentService
+    .createTextOutput(JSON.stringify(payload))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doPost(e) {
+  var body = JSON.parse(e.postData.contents);
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  // 1. Lưu JSON gốc để đồng bộ chính xác giữa các thiết bị
+  var rawSheet = ss.getSheetByName('RawData') || ss.insertSheet('RawData');
+  rawSheet.getRange('A1').setValue(JSON.stringify(body.data));
+  rawSheet.getRange('A2').setValue(new Date().toISOString());
+
+  // 2. Ghi bảng Nhật ký dễ đọc trên Google Sheets
+  if (body.rows && body.rows.length > 0) {
+    var logSheet = ss.getSheetByName('NhatKyTapLuyen') || ss.insertSheet('NhatKyTapLuyen');
+    logSheet.clearContents();
+    logSheet.getRange(1, 1, body.rows.length, body.rows[0].length).setValues(body.rows);
+    logSheet.getRange(1, 1, 1, body.rows[0].length).setFontWeight('bold').setBackground('#0D9488').setFontColor('#FFFFFF');
+    logSheet.setFrozenRows(1);
+  }
+
+  return ContentService
+    .createTextOutput(JSON.stringify({ ok: true, savedAt: new Date().toISOString() }))
+    .setMimeType(ContentService.MimeType.JSON);
+}`;
 
     let currentPage = 'overview';
     const loadedVideos = new Set();
@@ -991,14 +1031,241 @@
     })();
     let stripStartKey = getTodayKey();
     let showPresetPicker = false;
+    let showGsGuide = false;
 
-    function saveTrackerState() {
+    // --- Google Sheets Sync State ---
+    function getSavedGsUrl() {
+      try { return localStorage.getItem(GS_URL_KEY) || ''; } catch (e) { return ''; }
+    }
+    let gsUrl = getSavedGsUrl();
+    let gsLastSync = (() => {
+      try { return localStorage.getItem(GS_LAST_SYNC_KEY) || ''; } catch (e) { return ''; }
+    })();
+    let gsSyncState = gsUrl ? 'idle' : 'disconnected'; // disconnected | syncing | synced | error
+    let gsSyncError = '';
+    let gsPushTimer = null;
+
+    function initGsUrlFromQuery() {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const q = params.get('gs');
+        if (q && q.startsWith('https://script.google.com/')) {
+          localStorage.setItem(GS_URL_KEY, q.trim());
+          gsUrl = q.trim();
+          gsSyncState = 'idle';
+        }
+      } catch (e) {}
+    }
+
+    function buildSpreadsheetRows() {
+      const header = [
+        'Ngày',
+        'Buổi tập',
+        'Trạng thái',
+        'Số bài xong',
+        'Chi tiết bài tập & Mức tạ',
+        'Khởi động',
+        'Cardio ≥15p',
+        'Giãn cơ',
+        'Cân nặng (kg)',
+        'Ghi chú'
+      ];
+      const rows = [header];
+      const keys = Object.keys(trackerState.days).sort().reverse();
+      keys.forEach(k => {
+        const st = getDayStats(k);
+        if (!st.hasActivity) return;
+        const r = st.record;
+        const details = r.exercises.map(id => {
+          const ex = EXERCISES[id];
+          const name = ex ? ex.name : id;
+          const mark = r.completedExercises[id] ? '✓' : '○';
+          const w = (r.exerciseLogs[id] && r.exerciseLogs[id].weight) ? ` (${r.exerciseLogs[id].weight})` : '';
+          return `${mark} ${name}${w}`;
+        }).join(' | ');
+        rows.push([
+          k,
+          getSessionLabel(r.sessionType),
+          r.dayDone ? 'DONE' : 'Đang tập',
+          st.total > 0 ? `${st.doneCount}/${st.total}` : (r.dayDone ? '100%' : '0'),
+          details,
+          r.warmupDone ? '✓' : '',
+          r.cardioDone ? '✓' : '',
+          r.cooldownDone ? '✓' : '',
+          r.weightKg || '',
+          r.note || ''
+        ]);
+      });
+      return rows;
+    }
+
+    async function syncPushToGoogleSheets(silent = true) {
+      if (!gsUrl) return;
+      gsSyncState = 'syncing';
+      gsSyncError = '';
+      if (currentPage === 'checkin') updateGsSyncUiOnly();
+      try {
+        const payload = {
+          action: 'saveAll',
+          data: {
+            startDate: trackerState.startDate,
+            updatedAt: new Date().toISOString(),
+            days: trackerState.days
+          },
+          rows: buildSpreadsheetRows()
+        };
+        const res = await fetch(gsUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        if (!json || !json.ok) throw new Error('Phản hồi không hợp lệ từ Apps Script');
+        gsSyncState = 'synced';
+        gsLastSync = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+        try { localStorage.setItem(GS_LAST_SYNC_KEY, gsLastSync); } catch (e) {}
+        if (!silent) showToast('Đã đồng bộ lên Google Sheets ✓');
+      } catch (err) {
+        gsSyncState = 'error';
+        gsSyncError = 'Không kết nối được Apps Script (kiểm tra quyền "Anyone")';
+        if (!silent) showToast('Lỗi đồng bộ Google Sheets');
+      }
+      if (currentPage === 'checkin') updateGsSyncUiOnly();
+    }
+
+    async function syncPullFromGoogleSheets(isAutoBoot = false) {
+      if (!gsUrl) return;
+      gsSyncState = 'syncing';
+      gsSyncError = '';
+      if (currentPage === 'checkin') updateGsSyncUiOnly();
+      try {
+        const sep = gsUrl.includes('?') ? '&' : '?';
+        const res = await fetch(`${gsUrl}${sep}t=${Date.now()}`, { method: 'GET' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        if (json && json.data && typeof json.data.days === 'object') {
+          const remoteDaysCount = Object.keys(json.data.days).length;
+          const localDaysCount = Object.keys(trackerState.days).length;
+          if (remoteDaysCount > 0) {
+            trackerState = {
+              startDate: json.data.startDate || trackerState.startDate,
+              days: json.data.days
+            };
+            try { localStorage.setItem(STORAGE_KEY, JSON.stringify(trackerState)); } catch (e) {}
+            updateHeaderBadges();
+            if (currentPage === 'overview' || currentPage === 'checkin') renderCurrentPage();
+            if (!isAutoBoot) showToast('Đã tải dữ liệu mới nhất từ Google Sheets ✓');
+          } else if (localDaysCount > 0) {
+            // Sheet trống nhưng máy đang có dữ liệu -> đẩy lên Sheet
+            await syncPushToGoogleSheets(true);
+          }
+        }
+        gsSyncState = 'synced';
+        gsLastSync = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+        try { localStorage.setItem(GS_LAST_SYNC_KEY, gsLastSync); } catch (e) {}
+      } catch (err) {
+        gsSyncState = 'error';
+        gsSyncError = 'Không tải được dữ liệu từ Google Sheets';
+        if (!isAutoBoot) showToast('Không kết nối được Google Sheets');
+      }
+      if (currentPage === 'checkin') updateGsSyncUiOnly();
+    }
+
+    function updateGsSyncUiOnly() {
+      const badge = document.getElementById('gs-sync-status-badge');
+      const cardStatus = document.getElementById('gs-card-status-text');
+      if (badge) {
+        badge.innerHTML = renderGsBadgeHtml();
+      }
+      if (cardStatus) {
+        cardStatus.textContent = getGsStatusText();
+      }
+    }
+
+    function getGsStatusText() {
+      if (!gsUrl) return 'Chưa kết nối Google Sheets (đang lưu trên máy này)';
+      if (gsSyncState === 'syncing') return 'Đang đồng bộ với Google Sheets...';
+      if (gsSyncState === 'error') return gsSyncError || 'Lỗi đồng bộ';
+      if (gsSyncState === 'synced' && gsLastSync) return `Đã đồng bộ lúc ${gsLastSync}`;
+      return 'Đã kết nối Google Sheets';
+    }
+
+    function renderGsBadgeHtml() {
+      if (!gsUrl) {
+        return `<span class="w-2 h-2 rounded-full bg-slate-400"></span><span>Lưu cục bộ (chưa nối Sheets)</span>`;
+      }
+      if (gsSyncState === 'syncing') {
+        return `<span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span><span>Đang đồng bộ Sheets...</span>`;
+      }
+      if (gsSyncState === 'error') {
+        return `<span class="w-2 h-2 rounded-full bg-red-400"></span><span>Lỗi kết nối Sheets</span>`;
+      }
+      return `<span class="w-2 h-2 rounded-full bg-emerald-400"></span><span>Google Sheets${gsLastSync ? ` • ${gsLastSync}` : ' ✓'}</span>`;
+    }
+
+    function saveGsUrlConfig() {
+      const input = document.getElementById('gs-url-input');
+      if (!input) return;
+      const val = input.value.trim();
+      if (!val || !val.startsWith('https://script.google.com/')) {
+        alert('Vui lòng dán đúng link Google Apps Script Web App (bắt đầu bằng https://script.google.com/...)');
+        return;
+      }
+      gsUrl = val;
+      try { localStorage.setItem(GS_URL_KEY, gsUrl); } catch (e) {}
+      gsSyncState = 'idle';
+      showToast('Đã lưu link Google Sheets! Đang đồng bộ...');
+      syncPullFromGoogleSheets(false);
+    }
+
+    function disconnectGsUrl() {
+      if (!confirm('Ngắt kết nối Google Sheets trên trình duyệt này? Dữ liệu trên Sheet vẫn được giữ nguyên.')) return;
+      gsUrl = '';
+      gsLastSync = '';
+      gsSyncState = 'disconnected';
+      try {
+        localStorage.removeItem(GS_URL_KEY);
+        localStorage.removeItem(GS_LAST_SYNC_KEY);
+      } catch (e) {}
+      renderCurrentPage();
+      showToast('Đã ngắt kết nối Google Sheets');
+    }
+
+    function copyAppsScriptCode() {
+      navigator.clipboard.writeText(APPS_SCRIPT_CODE).then(() => {
+        showToast('Đã copy mã Apps Script ✓');
+      }).catch(() => {
+        alert('Không copy tự động được, bạn hãy bôi đen và copy đoạn mã trong khung.');
+      });
+    }
+
+    function copyQuickSyncLink() {
+      if (!gsUrl) return;
+      const shareUrl = `${window.location.origin}${window.location.pathname}?gs=${encodeURIComponent(gsUrl)}`;
+      navigator.clipboard.writeText(shareUrl).then(() => {
+        showToast('Đã copy link mở sẵn trên điện thoại ✓');
+      }).catch(() => {
+        prompt('Copy link này để mở trên điện thoại:', shareUrl);
+      });
+    }
+
+    function toggleGsGuidePanel() {
+      showGsGuide = !showGsGuide;
+      renderCurrentPage();
+    }
+
+    function saveTrackerState(skipPush = false) {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(trackerState));
       } catch (e) {
         // Ignore storage quota / private mode errors
       }
       updateHeaderBadges();
+      if (!skipPush && gsUrl) {
+        clearTimeout(gsPushTimer);
+        gsPushTimer = setTimeout(() => syncPushToGoogleSheets(true), 900);
+      }
     }
 
     function getDayRecord(dateKey) {
@@ -2035,6 +2302,81 @@
       `;
     }
 
+    function renderGoogleSheetsCard() {
+      return `
+        <div class="card-elevated rounded-2xl p-4 sm:p-5 space-y-3.5">
+          <div class="flex items-start justify-between gap-2">
+            <div class="flex items-center gap-2.5">
+              <div class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0" style="background: rgba(22,163,74,0.14); color: #16A34A;">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M3 14h18M10 3v18M5 3h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2z"/></svg>
+              </div>
+              <div>
+                <div class="text-sm font-extrabold">Đồng bộ Google Sheets</div>
+                <div id="gs-card-status-text" class="text-[11px] text-[var(--muted-foreground)]">${escapeHtml(getGsStatusText())}</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="space-y-2">
+            <input
+              id="gs-url-input"
+              type="url"
+              value="${escapeHtml(gsUrl)}"
+              placeholder="Dán link Apps Script (https://script.google.com/macros/s/...)"
+              class="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--card-subtle)] text-xs font-mono-num focus:outline-none focus:border-[var(--primary)]"
+            />
+            <div class="flex flex-wrap items-center gap-2">
+              <button onclick="saveGsUrlConfig()" class="flex-1 px-3 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-bold hover:opacity-90 transition-opacity cursor-pointer">
+                ${gsUrl ? 'Cập nhật & Đồng bộ' : 'Lưu & Kết nối'}
+              </button>
+              ${gsUrl ? `
+                <button onclick="syncPullFromGoogleSheets(false)" class="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--card-subtle)] hover:border-[var(--primary)] text-xs font-bold transition-colors cursor-pointer" title="Tải dữ liệu từ Google Sheets về máy này">
+                  ↓ Tải về
+                </button>
+                <button onclick="syncPushToGoogleSheets(false)" class="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--card-subtle)] hover:border-[var(--primary)] text-xs font-bold transition-colors cursor-pointer" title="Đẩy dữ liệu từ máy này lên Google Sheets">
+                  ↑ Đẩy lên
+                </button>
+              ` : ''}
+            </div>
+            ${gsUrl ? `
+              <div class="flex items-center justify-between gap-2 pt-1">
+                <button onclick="copyQuickSyncLink()" class="text-[11px] font-bold text-[var(--primary)] hover:underline cursor-pointer">
+                  🔗 Copy link đồng bộ sẵn cho điện thoại
+                </button>
+                <button onclick="disconnectGsUrl()" class="text-[11px] font-semibold text-[var(--error)] hover:underline cursor-pointer">
+                  Ngắt kết nối
+                </button>
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="pt-2 border-t border-[var(--border)]">
+            <button onclick="toggleGsGuidePanel()" class="w-full flex items-center justify-between text-xs font-bold text-[var(--primary)] hover:underline cursor-pointer">
+              <span>${showGsGuide ? '▾ Ẩn hướng dẫn cài Google Sheets (2 phút)' : '▸ Hướng dẫn cài Google Sheets miễn phí (2 phút)'}</span>
+            </button>
+
+            ${showGsGuide ? `
+              <div class="mt-3 space-y-2.5 text-xs text-[var(--muted-foreground)] bg-[var(--card-subtle)] border border-[var(--border)] rounded-xl p-3.5">
+                <ol class="space-y-1.5 list-decimal pl-4 leading-relaxed">
+                  <li>Tạo 1 file <strong>Google Sheets</strong> mới trên Drive (vd: <em>Checking Luyện Tập A. Minh</em>).</li>
+                  <li>Trên thanh menu Sheet chọn <strong>Tiện ích mở rộng (Extensions) → Apps Script</strong>.</li>
+                  <li>Xóa hết mã mặc định, dán đoạn mã bên dưới vào rồi bấm <strong>Lưu (Ctrl/Cmd+S)</strong>.</li>
+                  <li>Bấm <strong>Triển khai (Deploy) → Tùy chọn triển khai mới (New deployment)</strong> → Loại: <strong>Ứng dụng web (Web app)</strong> → Quyền truy cập: <strong>Bất kỳ ai (Anyone)</strong> → Deploy và copy URL dán vào ô trên.</li>
+                </ol>
+                <div class="flex items-center justify-between gap-2 pt-1">
+                  <span class="font-bold text-[var(--foreground)]">Mã Google Apps Script:</span>
+                  <button onclick="copyAppsScriptCode()" class="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] text-[11px] font-bold cursor-pointer">
+                    Copy mã
+                  </button>
+                </div>
+                <pre class="p-2.5 rounded-lg bg-slate-900 text-slate-100 text-[10px] font-mono-num overflow-x-auto max-h-40">${escapeHtml(APPS_SCRIPT_CODE)}</pre>
+              </div>
+            ` : ''}
+          </div>
+        </div>
+      `;
+    }
+
     function renderWorkoutHistory() {
       const entries = Object.keys(trackerState.days)
         .sort()
@@ -2138,9 +2480,14 @@
           <section class="hero-surface rounded-3xl p-5 sm:p-8 space-y-5">
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div class="space-y-1">
-                <div class="inline-flex items-center gap-2 text-xs font-semibold px-3 py-1 rounded-full hero-glass text-teal-200">
-                  <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
-                  <span>Theo dõi hằng ngày • Bắt đầu từ ${formatDateShort(trackerState.startDate)}</span>
+                <div class="flex flex-wrap items-center gap-2">
+                  <div class="inline-flex items-center gap-2 text-xs font-semibold px-3 py-1 rounded-full hero-glass text-teal-200">
+                    <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+                    <span>Theo dõi hằng ngày • Bắt đầu từ ${formatDateShort(trackerState.startDate)}</span>
+                  </div>
+                  <div id="gs-sync-status-badge" class="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full hero-glass text-slate-200">
+                    ${renderGsBadgeHtml()}
+                  </div>
                 </div>
                 <h1 class="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">Checking Luyện Tập Theo Ngày</h1>
                 <p class="text-xs sm:text-sm text-slate-300">Chọn ngày tập, chọn buổi hoặc tick chọn bài tập từ danh sách có sẵn, đánh dấu <strong class="text-white">Done</strong> — dữ liệu tự động lưu trên trình duyệt của bạn.</p>
@@ -2480,8 +2827,9 @@
               </section>
             </div>
 
-            <!-- Right Sidebar: Monthly Calendar + History -->
+            <!-- Right Sidebar: Google Sheets Sync + Monthly Calendar + History -->
             <aside class="lg:col-span-4 space-y-5 min-w-0">
+              ${renderGoogleSheetsCard()}
               ${renderMonthlyCalendar()}
               ${renderWorkoutHistory()}
             </aside>
@@ -2525,7 +2873,11 @@
 
     // Initial boot
     initTheme();
+    initGsUrlFromQuery();
     navigateTo('overview');
+    if (gsUrl) {
+      syncPullFromGoogleSheets(true);
+    }
   </script>
 </body>
 </html>
