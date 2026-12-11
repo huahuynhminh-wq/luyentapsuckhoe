@@ -6,4 +6,4 @@ Trang web tổng hợp giáo án luyện tập 4 buổi Upper / Lower kèm:
 - Video hướng dẫn từng bài tập (YouTube / TikTok)
 - Trang **Checking theo ngày** giúp tick hoàn thành bài tập, ghi mức tạ, cân nặng và theo dõi lịch sử luyện tập.
 
-👉 Truy cập qua GitHub Pages sau khi bật: `https://huahuynhminh-wq.github.io/cam-nang-luyen-tap/`
+👉 Truy cập qua GitHub Pages sau khi bật: `https://huahuynhminh-wq.github.io/luyentapsuckhoe/`
