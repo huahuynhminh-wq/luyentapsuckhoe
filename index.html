@@ -993,6 +993,7 @@
     })();
     let stripStartKey = addDays(getTodayKey(), -3);
     let showPresetPicker = false;
+    let showGsConnectBox = false;
 
     // --- Google Sheets Sync State ---
     function getSavedGsUrl() {
@@ -1186,6 +1187,27 @@
         }
       });
       return merged;
+    }
+
+    function toggleGsConnectBox() {
+      showGsConnectBox = !showGsConnectBox;
+      renderCurrentPage();
+    }
+
+    function savePrivateGsUrl() {
+      const input = document.getElementById('gs-private-url-input');
+      if (!input) return;
+      const val = input.value.trim();
+      if (!val || !val.startsWith('https://script.google.com/')) {
+        alert('Link không hợp lệ (cần bắt đầu bằng https://script.google.com/...)');
+        return;
+      }
+      gsUrl = val;
+      try { localStorage.setItem(GS_URL_KEY, gsUrl); } catch (e) {}
+      showGsConnectBox = false;
+      gsSyncState = 'idle';
+      showToast('Đã liên kết đồng bộ ✓');
+      syncNowWithGoogleSheets();
     }
 
     async function syncNowWithGoogleSheets() {
@@ -2541,7 +2563,20 @@
                 <div id="gs-card-status-text" class="text-[11px] text-[var(--muted-foreground)]">${escapeHtml(getGsStatusText())}</div>
               </div>
             </div>
+            <button onclick="toggleGsConnectBox()" class="w-7 h-7 rounded-lg border border-[var(--border)] bg-[var(--card-subtle)] hover:border-[var(--primary)] flex items-center justify-center text-xs text-[var(--muted-foreground)] transition-colors cursor-pointer shrink-0" title="Cài đặt liên kết đồng bộ" aria-label="Cài đặt liên kết đồng bộ">⚙</button>
           </div>
+
+          ${showGsConnectBox ? `
+            <div class="flex items-center gap-2 pt-1">
+              <input
+                id="gs-private-url-input"
+                type="password"
+                placeholder="Dán link đồng bộ riêng..."
+                class="flex-1 min-w-0 px-3 py-1.5 rounded-xl border border-[var(--border)] bg-[var(--card-subtle)] text-xs focus:outline-none focus:border-[var(--primary)]"
+              />
+              <button onclick="savePrivateGsUrl()" class="px-3 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-bold cursor-pointer shrink-0">Lưu</button>
+            </div>
+          ` : ''}
 
           <div class="flex flex-wrap items-center gap-2">
             <button onclick="syncNowWithGoogleSheets()" class="flex-1 px-3 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-bold hover:opacity-90 transition-opacity cursor-pointer">
