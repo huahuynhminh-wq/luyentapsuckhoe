@@ -991,7 +991,7 @@
       const now = new Date();
       return { year: now.getFullYear(), month: now.getMonth() };
     })();
-    let stripStartKey = getTodayKey();
+    let stripStartKey = addDays(getTodayKey(), -3);
     let showPresetPicker = false;
 
     // --- Google Sheets Sync State ---
@@ -1168,13 +1168,50 @@
       return `<span class="w-2 h-2 rounded-full bg-emerald-400"></span><span>Google Sheets${gsLastSync ? ` • ${gsLastSync}` : ' ✓'}</span>`;
     }
 
+    function mergeTrackerDays(localDays, remoteDays) {
+      const merged = { ...(remoteDays || {}) };
+      Object.keys(localDays || {}).forEach(k => {
+        const loc = localDays[k];
+        const rem = merged[k];
+        if (!rem) {
+          merged[k] = loc;
+          return;
+        }
+        const locCount = Array.isArray(loc.exercises) ? loc.exercises.filter(id => loc.completedExercises && loc.completedExercises[id]).length : 0;
+        const remCount = Array.isArray(rem.exercises) ? rem.exercises.filter(id => rem.completedExercises && rem.completedExercises[id]).length : 0;
+        const locScore = (loc.dayDone ? 100 : 0) + locCount + (loc.sessionType ? 1 : 0) + (loc.weightKg ? 1 : 0) + (loc.note ? 1 : 0);
+        const remScore = (rem.dayDone ? 100 : 0) + remCount + (rem.sessionType ? 1 : 0) + (rem.weightKg ? 1 : 0) + (rem.note ? 1 : 0);
+        if (locScore > remScore) {
+          merged[k] = loc;
+        }
+      });
+      return merged;
+    }
+
     async function syncNowWithGoogleSheets() {
       if (!gsUrl) {
         showToast('Trình duyệt này chưa được liên kết đồng bộ');
         return;
       }
-      await syncPushToGoogleSheets(true);
-      await syncPullFromGoogleSheets(false);
+      gsSyncState = 'syncing';
+      if (currentPage === 'checkin') updateGsSyncUiOnly();
+      try {
+        const sep = gsUrl.includes('?') ? '&' : '?';
+        const res = await fetch(`${gsUrl}${sep}t=${Date.now()}`, { method: 'GET' });
+        if (res.ok) {
+          const json = await res.json();
+          if (json && json.data && typeof json.data.days === 'object') {
+            trackerState = {
+              startDate: json.data.startDate || trackerState.startDate,
+              days: mergeTrackerDays(trackerState.days, json.data.days)
+            };
+            try { localStorage.setItem(STORAGE_KEY, JSON.stringify(trackerState)); } catch (e) {}
+            updateHeaderBadges();
+            if (currentPage === 'overview' || currentPage === 'checkin') renderCurrentPage();
+          }
+        }
+      } catch (e) {}
+      await syncPushToGoogleSheets(false);
     }
 
     function saveTrackerState(skipPush = false) {
@@ -1772,7 +1809,7 @@
     function jumpToToday() {
       const today = getTodayKey();
       selectedDateKey = today;
-      stripStartKey = today;
+      stripStartKey = addDays(today, -3);
       const d = parseDateKey(today);
       calendarMonthCursor = { year: d.getFullYear(), month: d.getMonth() };
       renderCurrentPage();
